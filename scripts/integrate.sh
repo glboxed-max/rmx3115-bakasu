@@ -18,18 +18,21 @@ grep -n 'kernelsu' drivers/Makefile drivers/Kconfig | head
 echo "::endgroup::"
 
 echo "::group::compat fixes"
-# MTK prebuilt's linker script knows .text/.text.hot but not clang's
-# .text.unlikely.* orphan section. KernelSU's ksu_install_rc_hook() is marked
-# __attribute__((cold)) upstream, so it lands in .text.unlikely and gets linked
-# into the freed __init area -> panic on first exec. Dropping the hint is safe.
-grep -rl 'ksu_install_rc_hook' KernelSU/kernel 2>/dev/null | while read -r f; do
-  if grep -q '__attribute__((cold))' "$f"; then
+# MTK's linker script knows .text/.text.hot but not clang's .text.unlikely.*
+# orphan section. Any __attribute__((cold)) helper can get linked into the freed
+# __init area -> panic on first exec. Removing the hint is safe, so strip it from
+# BakaSU sources (older trees hit this in ksu_install_rc_hook()).
+# NOTE: keep this tolerant of "no match" - the script runs with pipefail.
+cold_files=$(grep -rl '__attribute__((cold))' KernelSU/kernel 2>/dev/null || true)
+if [ -n "$cold_files" ]; then
+  echo "$cold_files" | while read -r f; do
     sed -i 's/__attribute__((cold))//g' "$f"
-    echo "  removed cold attribute: $f"
-  fi
-done
+    echo "  stripped cold: $f"
+  done
+else
+  echo "  no __attribute__((cold)) in BakaSU sources, nothing to do"
+fi
 
-# Old MTK trees build fine with this; keeps modpost warnings non-fatal.
 export KBUILD_MODPOST_WARN=1
 echo "::endgroup::"
 
