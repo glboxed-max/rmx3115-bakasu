@@ -1,0 +1,165 @@
+name: Build BakaSU kernel (RMX3115 / MT6889 / 4.14)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bakasu_ref:
+        description: 'BakaSU tag/commit'
+        required: false
+        default: 'v4.2.0-rc3'
+      defconfig:
+        description: 'kernel defconfig'
+        required: false
+        default: 'k6889v1_64_defconfig'
+      disable_module_sig:
+        description: 'Disable CONFIG_MODULE_SIG* (needed for stock vendor .ko: wifi/hotspot)'
+        type: boolean
+        default: true
+      package_boot:
+        description: 'Repack boot.img (needs stock/boot.img in repo)'
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/**'
+      - 'scripts/**'
+      - 'configs/**'
+  workflow_call:
+    inputs:
+      bakasu_ref:
+        type: string
+        default: 'v4.2.0-rc3'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  KERNEL_REPO: https://github.com/realme-kernel-opensource/realme_X7_X7Pro_X7ProExtreme_X7-5G_Q2Pro_V15_V5_Q2_Narzo30pro-5G_7-5G-AndroidS-kernel-source.git
+  BAKASU_REPO: https://github.com/Baka-SU/BakaSU.git
+  DEFCONFIG: ${{ inputs.defconfig || 'k6889v1_64_defconfig' }}
+  BAKASU_REF: ${{ inputs.bakasu_ref || 'v4.2.0-rc3' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout build repo
+        uses: actions/checkout@v4
+
+      - name: Run offline self-tests
+        run: python3 tests/selftest.py
+
+      - name: Free disk space (remove preinstalled SDKs)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/lib/jvm /opt/ghc \
+                      /usr/local/lib/android /usr/local/share/boost \
+                      "$AGENT_TOOLSDIRECTORY" 2>/dev/null || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo -E apt-get -y -qq install \
+            git make bc bison ccache openssl libssl-dev libelf-dev \
+            cpio flex zip unzip xz-utils curl wget ca-certificates \
+            python3 device-tree-compiler kmod \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
+            gcc g++ libtfm-dev dos2unix
+
+      - name: Cache toolchains
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            toolchain/clang
+            toolchain/gcc64
+            toolchain/gcc32
+          key: mtk6889-tc-clang6443078-gcc49-v1
+
+      - name: Download toolchains (clang 6443078 + GCC 4.9, same as stock build)
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p toolchain
+          cd toolchain
+
+          # clang: the exact AOSP build id in the device's /proc/version (6443078)
+          git clone -q --depth=1 -b 10.0 \
+            https://github.com/crdroidandroid/android_prebuilts_clang_host_linux-x86_clang-6443078 \
+            clang
+
+          # GCC 4.9 android prebuilts, only used for a few host/vendor pieces
+          mkdir -p gcc64 gcc32
+          wget -q -O gcc-aarch64.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/+archive/refs/tags/android-12.1.0_r27.tar.gz"
+          tar -C gcc64 -zxf gcc-aarch64.tar.gz && rm -f gcc-aarch64.tar.gz
+          wget -q -O gcc-arm.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/arm/arm-linux-androideabi-4.9/+archive/refs/tags/android-12.1.0_r27.tar.gz"
+          tar -C gcc32 -zxf gcc-arm.tar.gz && rm -f gcc-arm.tar.gz
+
+          ./clang/bin/clang --version
+
+      - name: Fetch kernel source + BakaSU
+        run: bash scripts/fetch-source.sh
+
+      - name: Integrate BakaSU + apply manual hooks
+        run: bash scripts/integrate.sh
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: rmx3115-bakasu-${{ env.BAKASU_REF }}
+          max-size: 4G
+
+      - name: Build kernel
+        run: bash scripts/build.sh
+
+      - name: Package artifacts
+        run: bash scripts/package.sh
+
+      - name: Build summary
+        run: |
+          {
+            echo "## BakaSU kernel build"
+            echo ""
+            echo "| item | value |"
+            echo "|---|---|"
+            echo "| kernel source | \`realme X7 series AndroidS 4.14.186\` |"
+            echo "| defconfig | \`$DEFCONFIG\` |"
+            echo "| BakaSU | \`$BAKASU_REF\` |"
+            echo "| Image.gz | $(du -h out/arch/arm64/boot/Image.gz 2>/dev/null | cut -f1) |"
+            echo "| boot.img | $(du -h dist/boot-bakasu.img 2>/dev/null | cut -f1 || echo 'not built') |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Image.gz
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image.gz-${{ env.BAKASU_REF }}
+          path: |
+            out/arch/arm64/boot/Image.gz
+            dist/Image.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload boot image
+        if: ${{ (inputs.package_boot == true || inputs.package_boot == null) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-bakasu
+          path: dist/boot-bakasu.img
+          if-no-files-found: warn
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            out/.config
+            build.log
+          if-no-files-found: ignore

@@ -1,0 +1,9 @@
+kernel/
+out/
+dist/
+toolchain/
+build.log
+*.img
+!stock/boot.img
+__pycache__/
+*.pyc
