@@ -90,6 +90,9 @@ def hook_stat():
 __attribute__((hot))
 extern int ksu_handle_stat(int *dfd, const char __user **filename_user, int *flags);
 extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
+#if defined(__ARCH_WANT_STAT64) || defined(__ARCH_WANT_COMPAT_STAT64)
+extern void ksu_handle_fstat64_ret(unsigned long *fd, struct stat64 __user **statbuf_ptr);
+#endif
 #endif
 
 """
@@ -121,6 +124,19 @@ extern void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statb
         t = insert_at_line_start(t, j, ret)
     else:
         errors.append("fs/stat.c: newfstat return anchor not found")
+
+    # BakaSU's manual_hook_check.mk hard-fails without this one (32-bit su)
+    ret64 = """#ifdef CONFIG_KSU_MANUAL_HOOK
+	ksu_handle_fstat64_ret(&fd, &statbuf);
+#endif
+"""
+    f64 = t.find("SYSCALL_DEFINE2(fstat64")
+    c64 = t.find("cp_new_stat64(&stat, statbuf);", f64) if f64 > 0 else -1
+    r64 = t.find("return error;", c64) if c64 > 0 else -1
+    if r64 > 0:
+        t = insert_at_line_start(t, r64, ret64)
+    else:
+        errors.append("fs/stat.c: fstat64/cp_new_stat64 anchor not found")
 
     write(p, t)
     print("  fs/stat.c: hooked")
